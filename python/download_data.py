@@ -24,8 +24,8 @@ RAW_DIR = PROJECT_ROOT / "data" / "raw"
 
 
 def pick_meta(files: list[str], category: str) -> str:
-    """Метаданные товаров: raw/meta_categories/meta_<Category>.jsonl.gz"""
-    found = [f for f in files if f.endswith(".jsonl.gz") and f"meta_{category}" in f]
+    """Метаданные товаров: raw/meta_categories/meta_<Category>.jsonl"""
+    found = [f for f in files if f.endswith(".jsonl") and f"meta_{category}" in f]
     if not found:
         raise SystemExit(f"Не нашёл метаданные для {category}. Запусти с --list.")
     found.sort(key=lambda f: (0 if f.startswith("raw/") else 1, len(f)))
