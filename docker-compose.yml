@@ -1,0 +1,19 @@
+services:
+  db:
+    image: postgres:16
+    container_name: marketplace_credit_db
+    environment:
+      POSTGRES_DB: marketplace_credit
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    command: >
+      postgres -c shared_preload_libraries=pg_stat_statements
+               -c pg_stat_statements.track=all
+               -c track_io_timing=on
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
