@@ -1,13 +1,9 @@
 """
-ETL: загрузка реальных данных Amazon Reviews 2023 (Toys_and_Games)
+ETL v2: загрузка реальных данных Amazon Reviews 2023 (Toys_and_Games)
 + генерация синтетических кредитных сущностей (random_state=42).
 
-Шаги:
-  1. meta jsonl  -> seller, product, category, product_category
-  2. rating csv  -> staging.review_raw -> customer, review (партицированная)
-  3. синтетика   -> financials, warehouse, stock_batch, loan_contract,
-                    collateral, guarantor, payment
-  4. sales_estimate считается SQL-агрегатом из реальных отзывов
+Исправлено в v2: последовательные COPY (один COPY на соединение),
+справочники seller/category вставляются до фактов (FK), прогресс-печать.
 
 Запуск:  python python/etl_load.py
 """
@@ -27,15 +23,15 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 SEED = 42
-BORROWERS = 5000          # сколько продавцов становятся заёмщиками
-BATCH = 5000              # размер батча вставки
+BORROWERS = 5000
+BATCH = 5000
 
 
 def connect():
     load_dotenv(PROJECT_ROOT / ".env")
     return psycopg.connect(
         host=os.getenv("PGHOST", "localhost"),
-        port=int(os.getenv("PGPORT", 5432)),
+        port=int(os.getenv("PGPORT", 5433)),
         dbname=os.getenv("PGDATABASE", "marketplace_credit"),
         user=os.getenv("PGUSER", "postgres"),
         password=os.getenv("PGPASSWORD", "postgres"),
@@ -54,47 +50,53 @@ def clean_price(value) -> float | None:
 
 
 def step1_meta(cur) -> None:
-    """Продавцы, товары, категории из meta jsonl (поточно, COPY)."""
+    """Продавцы, товары, категории из meta jsonl (один проход, буфер, COPY по очереди)."""
     manifest = json.loads((RAW_DIR / "manifest.json").read_text(encoding="utf-8"))
     meta_path = PROJECT_ROOT / manifest["meta_file"]
 
     sellers: dict[str, int] = {}
     categories: dict[str, int] = {}
     cat_parent: dict[str, str | None] = {}
+    products: list[tuple] = []
+    prod_cats: list[tuple] = []
+    n = 0
 
-    with cur.copy("COPY credit.product (parent_asin, seller_id, title, price,"
-                  " average_rating, rating_number, main_category) FROM STDIN") as cp, \
-         cur.copy("COPY credit.product_category (product_asin, category_id) FROM STDIN") as cc:
-        with open(meta_path, encoding="utf-8") as fh:
-            for line in fh:
-                obj = json.loads(line)
-                asin = obj.get("parent_asin")
-                if not asin:
+    with open(meta_path, encoding="utf-8") as fh:
+        for line in fh:
+            obj = json.loads(line)
+            asin = obj.get("parent_asin")
+            if not asin:
+                continue
+            store = obj.get("store") or "Unknown Store"
+            if store not in sellers:
+                sellers[store] = len(sellers) + 1
+            products.append((
+                asin, sellers[store], obj.get("title") or "Untitled",
+                clean_price(obj.get("price")),
+                float(obj.get("average_rating") or 0),
+                int(obj.get("rating_number") or 0),
+                obj.get("main_category") or "Toys_and_Games",
+            ))
+            local: set[str] = set()   # защита от дублей (asin, category) внутри товара
+            for path in obj.get("categories") or []:
+                if not isinstance(path, list):
                     continue
-                store = obj.get("store") or "Unknown Store"
-                if store not in sellers:
-                    sellers[store] = len(sellers) + 1
-                cp.write_row((
-                    asin, sellers[store], obj.get("title") or "Untitled",
-                    clean_price(obj.get("price")),
-                    float(obj.get("average_rating") or 0),
-                    int(obj.get("rating_number") or 0),
-                    obj.get("main_category") or "Toys_and_Games",
-                ))
-                # категории: пути вида ["Toys & Games","Puzzles","Jigsaw"]
-                for path in obj.get("categories") or []:
-                    if not isinstance(path, list):
+                prev = None
+                for name in path:
+                    if not isinstance(name, str) or not name:
                         continue
-                    prev = None
-                    for name in path:
-                        if not isinstance(name, str) or not name:
-                            continue
-                        if name not in categories:
-                            categories[name] = len(categories) + 1
-                            cat_parent[name] = prev
-                        cc.write_row((asin, categories[name]))
-                        prev = name
+                    if name not in categories:
+                        categories[name] = len(categories) + 1
+                        cat_parent[name] = prev
+                    if name not in local:
+                        local.add(name)
+                        prod_cats.append((asin, categories[name]))
+                    prev = name
+            n += 1
+            if n % 200000 == 0:
+                print(f"  meta: обработано {n} товаров ...", flush=True)
 
+    # справочники ДО фактов: FK видят строки своей же транзакции
     cur.executemany(
         "INSERT INTO credit.seller (seller_id, seller_name, legal_form, inn, contact_email)"
         " OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s)",
@@ -110,7 +112,16 @@ def step1_meta(cur) -> None:
         [(cid, name, categories[cat_parent[name]] if cat_parent[name] else None)
          for name, cid in categories.items()],
     )
-    print(f"  seller={len(sellers)}, product/category загружены")
+    with cur.copy("COPY credit.product (parent_asin, seller_id, title, price,"
+                  " average_rating, rating_number, main_category) FROM STDIN") as cp:
+        for row in products:
+            cp.write_row(row)
+    print(f"  product: {len(products)} строк скопировано", flush=True)
+    with cur.copy("COPY credit.product_category (product_asin, category_id) FROM STDIN") as cc:
+        for row in prod_cats:
+            cc.write_row(row)
+    print(f"  seller={len(sellers)}, category={len(categories)},"
+          f" product_category={len(prod_cats)}", flush=True)
 
 
 def step2_reviews(cur) -> None:
@@ -122,10 +133,10 @@ def step2_reviews(cur) -> None:
     cur.execute("DROP TABLE IF EXISTS staging.review_raw")
     cur.execute("""
         CREATE UNLOGGED TABLE staging.review_raw (
-            user_id     TEXT        NOT NULL,
-            parent_asin TEXT        NOT NULL,
+            user_id     TEXT         NOT NULL,
+            parent_asin TEXT         NOT NULL,
             rating      NUMERIC(2,1) NOT NULL,
-            ts_ms       BIGINT      NOT NULL)""")
+            ts_ms       BIGINT       NOT NULL)""")
 
     with cur.copy("COPY staging.review_raw (user_id, parent_asin, rating, ts_ms)"
                   " FROM STDIN") as cp:
@@ -134,6 +145,7 @@ def step2_reviews(cur) -> None:
             next(reader)  # заголовок
             for row in reader:
                 cp.write_row((row[0], row[1], row[2], int(row[3])))
+    print("  staging: отзывы скопированы, переливка ...", flush=True)
 
     cur.execute("INSERT INTO credit.customer (user_id)"
                 " SELECT DISTINCT user_id FROM staging.review_raw")
@@ -144,7 +156,7 @@ def step2_reviews(cur) -> None:
         WHERE EXISTS (SELECT 1 FROM credit.product p
                       WHERE p.parent_asin = r.parent_asin)""")
     cur.execute("DROP TABLE staging.review_raw")
-    print("  customer + review загружены через staging")
+    print("  customer + review загружены через staging", flush=True)
 
 
 def step3_synthetic(cur) -> None:
@@ -160,7 +172,6 @@ def step3_synthetic(cur) -> None:
             " WHERE seller_id = ANY(%s)", (borrowers,)).fetchall():
         products_by_seller.setdefault(sid, []).append(asin)
 
-    # финансовая база заёмщика (выручка зависит от размера ассортимента)
     revenue: dict[int, float] = {
         sid: round(len(products_by_seller[sid]) * rnd.uniform(800, 2500), 2)
         for sid in borrowers}
@@ -174,13 +185,11 @@ def step3_synthetic(cur) -> None:
          for sid in borrowers for year in (2022, 2023, 2024, 2025)],
     )
 
-    warehouses: dict[int, int] = {}
     wh_rows, batch_rows = [], []
     batch_id = 0
     for sid in borrowers:
         for _ in range(rnd.randint(1, 2)):
             wid = len(wh_rows) + 1
-            warehouses.setdefault(sid, wid)
             wh_rows.append((sid, rnd.choice(["Newark", "Columbus", "Reno", "Austin"]),
                             f"{rnd.randint(1, 99)} Commerce Rd", rnd.randint(5000, 50000)))
             for _ in range(rnd.randint(2, 4)):
@@ -190,7 +199,7 @@ def step3_synthetic(cur) -> None:
                     wid, rnd.choice(products_by_seller[sid]), rnd.randint(50, 5000),
                     round(rnd.uniform(3, 120), 2), received,
                     received + timedelta(days=rnd.randint(180, 900)) if rnd.random() < 0.3 else None,
-                    0.0))  # appraisal_value проставим ниже по unit_cost*qty*0.7
+                    0.0))
 
     cur.executemany(
         "INSERT INTO credit.warehouse (warehouse_id, seller_id, city, address, capacity_units)"
@@ -209,10 +218,9 @@ def step3_synthetic(cur) -> None:
         for _ in range(rnd.randint(1, 2)):
             cid += 1
             issued = date(2023, 1, 1) + timedelta(days=rnd.randint(0, 900))
-            amount = round(revenue[sid] * rnd.uniform(0.15, 0.49), 2)  # триггер: <=50% выручки
+            amount = round(revenue[sid] * rnd.uniform(0.15, 0.49), 2)
             term = rnd.choice((6, 12, 18, 24, 36))
             contract_rows.append((sid, amount, round(rnd.uniform(9, 21), 2), issued, term))
-            # залог: у ~40% договоров обеспечение < 80% суммы (обязательный запрос 2)
             for _ in range(rnd.randint(1, 2)):
                 k = rnd.uniform(0.5, 1.15)
                 collateral_rows.append((cid, rnd.randint(1, len(batch_rows)),
@@ -245,7 +253,7 @@ def step3_synthetic(cur) -> None:
         "INSERT INTO credit.payment (contract_id, due_date, paid_date, amount, status)"
         " VALUES (%s, %s, %s, %s, %s)", payment_rows)
     print(f"  contracts={len(contract_rows)}, collateral={len(collateral_rows)},"
-          f" guarantors={len(guarantor_rows)}, payments={len(payment_rows)}")
+          f" guarantors={len(guarantor_rows)}, payments={len(payment_rows)}", flush=True)
 
 
 def step4_sales_estimate(cur) -> None:
@@ -257,21 +265,21 @@ def step4_sales_estimate(cur) -> None:
         FROM credit.review r JOIN credit.product p USING (parent_asin)
         WHERE r.review_ts >= DATE '2022-01-01' AND p.seller_id IS NOT NULL
         GROUP BY 1, 2""")
-    print("  sales_estimate посчитана из реальных отзывов")
+    print("  sales_estimate посчитана из реальных отзывов", flush=True)
 
 
 def main() -> None:
     with connect() as conn, conn.cursor() as cur:
-        print("Шаг 1: продавцы, товары, категории ...")
+        print("Шаг 1: продавцы, товары, категории ...", flush=True)
         step1_meta(cur)
         conn.commit()
-        print("Шаг 2: покупатели и отзывы (staging) ...")
+        print("Шаг 2: покупатели и отзывы (staging) ...", flush=True)
         step2_reviews(cur)
         conn.commit()
-        print("Шаг 3: кредитная надстройка (seed=42) ...")
+        print("Шаг 3: кредитная надстройка (seed=42) ...", flush=True)
         step3_synthetic(cur)
         conn.commit()
-        print("Шаг 4: sales_estimate ...")
+        print("Шаг 4: sales_estimate ...", flush=True)
         step4_sales_estimate(cur)
         conn.commit()
         for row in cur.execute("""
