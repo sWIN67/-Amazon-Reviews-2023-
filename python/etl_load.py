@@ -1,14 +1,15 @@
 """
-ETL v2: загрузка реальных данных Amazon Reviews 2023 (Toys_and_Games)
+ETL v4: загрузка реальных данных Amazon Reviews 2023 (Toys_and_Games)
 + генерация синтетических кредитных сущностей (random_state=42).
 
-Исправлено в v2: последовательные COPY (один COPY на соединение),
-справочники seller/category вставляются до фактов (FK), прогресс-печать.
+v4: исправлены кортежи синтетики (id складов/договоров/партий),
+    добавлен флаг --start-step для продолжения с нужного шага.
 
-Запуск:  python python/etl_load.py
+Запуск:  python python/etl_load.py [--start-step 3]
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import json
@@ -24,7 +25,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 SEED = 42
 BORROWERS = 5000
-BATCH = 5000
 
 
 def connect():
@@ -50,7 +50,6 @@ def clean_price(value) -> float | None:
 
 
 def step1_meta(cur) -> None:
-    """Продавцы, товары, категории из meta jsonl (один проход, буфер, COPY по очереди)."""
     manifest = json.loads((RAW_DIR / "manifest.json").read_text(encoding="utf-8"))
     meta_path = PROJECT_ROOT / manifest["meta_file"]
 
@@ -77,10 +76,10 @@ def step1_meta(cur) -> None:
                 int(obj.get("rating_number") or 0),
                 obj.get("main_category") or "Toys_and_Games",
             ))
-            local: set[str] = set()   # защита от дублей (asin, category) внутри товара
-            for path in obj.get("categories") or []:
-                if not isinstance(path, list):
-                    continue
+            local: set[str] = set()
+            raw_cats = obj.get("categories") or []
+            paths = raw_cats if raw_cats and isinstance(raw_cats[0], list) else [raw_cats]
+            for path in paths:
                 prev = None
                 for name in path:
                     if not isinstance(name, str) or not name:
@@ -96,7 +95,6 @@ def step1_meta(cur) -> None:
             if n % 200000 == 0:
                 print(f"  meta: обработано {n} товаров ...", flush=True)
 
-    # справочники ДО фактов: FK видят строки своей же транзакции
     cur.executemany(
         "INSERT INTO credit.seller (seller_id, seller_name, legal_form, inn, contact_email)"
         " OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s)",
@@ -125,7 +123,6 @@ def step1_meta(cur) -> None:
 
 
 def step2_reviews(cur) -> None:
-    """Отзывы через staging (переливка): COPY -> customer + review."""
     manifest = json.loads((RAW_DIR / "manifest.json").read_text(encoding="utf-8"))
     csv_path = PROJECT_ROOT / manifest["reviews_file"]
 
@@ -142,7 +139,7 @@ def step2_reviews(cur) -> None:
                   " FROM STDIN") as cp:
         with open(csv_path, newline="", encoding="utf-8") as fh:
             reader = csv.reader(fh)
-            next(reader)  # заголовок
+            next(reader)
             for row in reader:
                 cp.write_row((row[0], row[1], row[2], int(row[3])))
     print("  staging: отзывы скопированы, переливка ...", flush=True)
@@ -160,7 +157,6 @@ def step2_reviews(cur) -> None:
 
 
 def step3_synthetic(cur) -> None:
-    """Кредитная надстройка: договоры, залоги, поручители, платежи, финансы."""
     rnd = random.Random(SEED)
 
     borrowers = [r[0] for r in cur.execute(
@@ -186,20 +182,18 @@ def step3_synthetic(cur) -> None:
     )
 
     wh_rows, batch_rows = [], []
-    batch_id = 0
     for sid in borrowers:
         for _ in range(rnd.randint(1, 2)):
             wid = len(wh_rows) + 1
-            wh_rows.append((sid, rnd.choice(["Newark", "Columbus", "Reno", "Austin"]),
+            wh_rows.append((wid, sid, rnd.choice(["Newark", "Columbus", "Reno", "Austin"]),
                             f"{rnd.randint(1, 99)} Commerce Rd", rnd.randint(5000, 50000)))
             for _ in range(rnd.randint(2, 4)):
-                batch_id += 1
                 received = date(2024, 1, 1) + timedelta(days=rnd.randint(0, 600))
+                qty = rnd.randint(50, 5000)
+                cost = round(rnd.uniform(3, 120), 2)
                 batch_rows.append((
-                    wid, rnd.choice(products_by_seller[sid]), rnd.randint(50, 5000),
-                    round(rnd.uniform(3, 120), 2), received,
-                    received + timedelta(days=rnd.randint(180, 900)) if rnd.random() < 0.3 else None,
-                    0.0))
+                    wid, rnd.choice(products_by_seller[sid]), qty, cost, received,
+                    received + timedelta(days=rnd.randint(180, 900)) if rnd.random() < 0.3 else None))
 
     cur.executemany(
         "INSERT INTO credit.warehouse (warehouse_id, seller_id, city, address, capacity_units)"
@@ -208,8 +202,8 @@ def step3_synthetic(cur) -> None:
         "INSERT INTO credit.stock_batch (batch_id, warehouse_id, product_asin, qty,"
         " unit_cost, received_at, expires_at, appraisal_value)"
         " OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-        [(b[0], b[1], b[2], b[3], b[4], b[5], b[6], round(b[3] * b[4] * 0.7, 2))
-         for b in batch_rows],
+        [(i, b[0], b[1], b[2], b[3], b[4], b[5], round(b[2] * b[3] * 0.7, 2))
+         for i, b in enumerate(batch_rows, start=1)],
     )
 
     contract_rows, collateral_rows, guarantor_rows, payment_rows = [], [], [], []
@@ -220,7 +214,7 @@ def step3_synthetic(cur) -> None:
             issued = date(2023, 1, 1) + timedelta(days=rnd.randint(0, 900))
             amount = round(revenue[sid] * rnd.uniform(0.15, 0.49), 2)
             term = rnd.choice((6, 12, 18, 24, 36))
-            contract_rows.append((sid, amount, round(rnd.uniform(9, 21), 2), issued, term))
+            contract_rows.append((cid, sid, amount, round(rnd.uniform(9, 21), 2), issued, term))
             for _ in range(rnd.randint(1, 2)):
                 k = rnd.uniform(0.5, 1.15)
                 collateral_rows.append((cid, rnd.randint(1, len(batch_rows)),
@@ -257,7 +251,6 @@ def step3_synthetic(cur) -> None:
 
 
 def step4_sales_estimate(cur) -> None:
-    """Выручка по месяцам — агрегат из РЕАЛЬНЫХ отзывов (методика: сумма цен x 10)."""
     cur.execute("""
         INSERT INTO credit.sales_estimate (seller_id, month, units_estimated, revenue_estimated)
         SELECT p.seller_id, date_trunc('month', r.review_ts)::date, count(*),
@@ -269,19 +262,27 @@ def step4_sales_estimate(cur) -> None:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--start-step", type=int, default=1, choices=(1, 2, 3, 4))
+    args = ap.parse_args()
+
     with connect() as conn, conn.cursor() as cur:
-        print("Шаг 1: продавцы, товары, категории ...", flush=True)
-        step1_meta(cur)
-        conn.commit()
-        print("Шаг 2: покупатели и отзывы (staging) ...", flush=True)
-        step2_reviews(cur)
-        conn.commit()
-        print("Шаг 3: кредитная надстройка (seed=42) ...", flush=True)
-        step3_synthetic(cur)
-        conn.commit()
-        print("Шаг 4: sales_estimate ...", flush=True)
-        step4_sales_estimate(cur)
-        conn.commit()
+        if args.start_step <= 1:
+            print("Шаг 1: продавцы, товары, категории ...", flush=True)
+            step1_meta(cur)
+            conn.commit()
+        if args.start_step <= 2:
+            print("Шаг 2: покупатели и отзывы (staging) ...", flush=True)
+            step2_reviews(cur)
+            conn.commit()
+        if args.start_step <= 3:
+            print("Шаг 3: кредитная надстройка (seed=42) ...", flush=True)
+            step3_synthetic(cur)
+            conn.commit()
+        if args.start_step <= 4:
+            print("Шаг 4: sales_estimate ...", flush=True)
+            step4_sales_estimate(cur)
+            conn.commit()
         for row in cur.execute("""
             SELECT 'seller', count(*) FROM credit.seller UNION ALL
             SELECT 'product', count(*) FROM credit.product UNION ALL
