@@ -98,12 +98,16 @@ fin AS (
     FROM credit.financials f JOIN ly ON f.year = ly.y
 ),
 debt AS (
+    SELECT lc.seller_id, sum(lc.amount) AS total_loans
+    FROM credit.loan_contract lc
+    WHERE lc.status <> 'CLOSED'
+    GROUP BY lc.seller_id
+),
+outst AS (
     SELECT lc.seller_id,
-           sum(lc.amount)                                   AS total_loans,
            sum(p.amount) FILTER (WHERE p.paid_date IS NULL) AS outstanding
     FROM credit.loan_contract lc
-    LEFT JOIN credit.payment p ON p.contract_id = lc.contract_id
-    WHERE lc.status <> 'CLOSED'
+    JOIN credit.payment p ON p.contract_id = lc.contract_id
     GROUP BY lc.seller_id
 ),
 coll AS (
@@ -118,7 +122,7 @@ SELECT s.seller_id,
        fin.revenue,
        fin.net_profit,
        coalesce(d.total_loans, 0)  AS total_loans,
-       coalesce(d.outstanding, 0)  AS outstanding_debt,
+       coalesce(o.outstanding, 0)  AS outstanding_debt,
        coalesce(co.pledged, 0)     AS pledged_total,
        round(coalesce(d.total_loans, 0) / nullif(fin.revenue, 0), 3) AS debt_to_revenue,
        CASE
@@ -132,6 +136,7 @@ SELECT s.seller_id,
 FROM credit.seller s
 JOIN fin  ON fin.seller_id = s.seller_id
 LEFT JOIN debt d ON d.seller_id = s.seller_id
+LEFT JOIN outst o ON o.seller_id = s.seller_id
 LEFT JOIN coll co ON co.seller_id = s.seller_id;
 
 -- Уникальный индекс нужен для REFRESH ... CONCURRENTLY (без блокировки чтения)

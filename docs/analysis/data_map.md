@@ -60,7 +60,7 @@ loan_contract 1—N payment; loan_contract 1—N risk_assessment.
 | Синтетика | seller | inn | CHAR(12) | 771234567890 | Да | Да | коммерческая тайна |
 | Синтетика | seller | legal_form | VARCHAR(10) | ИП | Да | Нет | открытые |
 | Синтетика | seller | contact_email | VARCHAR(100) | owner@pickle.ru | Нет | Нет | ПДн (ИП) |
-| Amazon rating_only | customer | user_id | VARCHAR(32) | AGKASBHYZPGTEPO6LWZPVJWB2BVA | Да | Да | обезличенный идентификатор |
+| Amazon rating_only | customer | user_id | VARCHAR(64) | AGKASBHYZPGTEPO6LWZPVJWB2BVA | Да | Да | обезличенный идентификатор |
 | Amazon rating_only | review | rating | NUMERIC(2,1) | 3.0 | Да | Нет | открытые |
 | Amazon rating_only | review | review_ts | TIMESTAMPTZ | 2016-01-13 01:09:42+00 | Да | Нет | открытые |
 | Amazon meta | category | category_name | VARCHAR(150) | Toys & Games | Да | Да | открытые |

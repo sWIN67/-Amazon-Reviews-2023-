@@ -61,7 +61,7 @@ CREATE TABLE product_category (
 -- 5. customer — покупатель; user_id уже псевдонимизирован источником
 -- ----------------------------------------------------------------------------
 CREATE TABLE customer (
-    user_id         VARCHAR(32) PRIMARY KEY,
+    user_id         VARCHAR(64) PRIMARY KEY,
     first_review_at TIMESTAMPTZ,
     last_review_at  TIMESTAMPTZ,
     review_count    INTEGER NOT NULL DEFAULT 0 CHECK (review_count >= 0)
@@ -72,7 +72,7 @@ CREATE TABLE customer (
 -- ----------------------------------------------------------------------------
 CREATE TABLE review (
     review_id   BIGINT GENERATED ALWAYS AS IDENTITY,
-    user_id     VARCHAR(32)  NOT NULL REFERENCES customer (user_id),
+    user_id     VARCHAR(64)  NOT NULL REFERENCES customer (user_id),
     parent_asin VARCHAR(10)  NOT NULL REFERENCES product (parent_asin),
     rating      NUMERIC(2,1) NOT NULL CHECK (rating BETWEEN 1.0 AND 5.0),
     review_ts   TIMESTAMPTZ  NOT NULL,                   -- из epoch ms источника
