@@ -215,10 +215,12 @@ def step3_synthetic(cur) -> None:
             amount = round(revenue[sid] * rnd.uniform(0.15, 0.49), 2)
             term = rnd.choice((6, 12, 18, 24, 36))
             contract_rows.append((cid, sid, amount, round(rnd.uniform(9, 21), 2), issued, term))
-            for _ in range(rnd.randint(1, 2)):
-                k = rnd.uniform(0.5, 1.15)
+            n_coll = rnd.randint(1, 2)
+            under = rnd.random() < 0.25          # ~25% договоров недообеспечены
+            k = rnd.uniform(0.4, 0.75) if under else rnd.uniform(0.9, 1.5)
+            for _ in range(n_coll):
                 collateral_rows.append((cid, rnd.randint(1, len(batch_rows)),
-                                        round(amount * k / 2, 2), rnd.randint(10, 60)))
+                                        round(amount * k / n_coll, 2), rnd.randint(10, 60)))
             for g in range(rnd.randint(1, 2)):
                 passport = f"{rnd.randint(1000, 9999)}{rnd.randint(100000, 999999)}"
                 guarantor_rows.append((
@@ -251,6 +253,8 @@ def step3_synthetic(cur) -> None:
 
 
 def step4_sales_estimate(cur) -> None:
+    """Выручка по месяцам из реальных отзывов; идемпотентно (сначала TRUNCATE)."""
+    cur.execute("TRUNCATE credit.sales_estimate")
     cur.execute("""
         INSERT INTO credit.sales_estimate (seller_id, month, units_estimated, revenue_estimated)
         SELECT p.seller_id, date_trunc('month', r.review_ts)::date, count(*),
