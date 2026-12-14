@@ -30,6 +30,13 @@ BATCH = 1000
 def connect(role: str | None = None):
     """Подключение: по умолчанию суперпользователь из .env,
     либо указанная роль (для демонстрации разграничения доступа)."""
+    ROLE_PASSWORDS = {
+        "credit_analyst": "analyst_demo",
+        "credit_operator": "operator_demo",
+        "loan_committee": "committee_demo",
+        "db_admin": "admin_demo",
+        "auditor": "auditor_demo",
+    }
     load_dotenv(PROJECT_ROOT / ".env")
     params = dict(
         host=os.getenv("PGHOST", "localhost"),
@@ -40,7 +47,7 @@ def connect(role: str | None = None):
     )
     if role:
         params["user"] = role
-        params["password"] = f"{role}_demo" if role != "db_admin" else "admin_demo"
+        params["password"] = ROLE_PASSWORDS[role]
     conn = psycopg.connect(**params)
     conn.execute("SET search_path TO credit, staging, public")
     return conn
